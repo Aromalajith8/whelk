@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. core-v0.1.0)"
+        description: "Release tag (e.g. core-v0.2.0)"
         required: true
-        default: "core-v0.1.0"
+        default: "core-v0.2.0"
 
 permissions:
   contents: write
@@ -20,8 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev \
-            wget xz-utils zstd mmdebstrap qemu-user-static binfmt-support \
-            debian-archive-keyring python3
+            wget xz-utils gzip e2fsprogs mmdebstrap qemu-user-static \
+            binfmt-support debian-archive-keyring python3
 
       - name: Build Custom ARM64 Kernel (Linux 6.6 LTS)
         run: |
@@ -33,8 +33,10 @@ jobs:
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
 
-          # Enable VirtIO, USB xHCI passthrough, and Wireless stack
+          # VirtIO, Ext4, USB xHCI passthrough, and Wireless stack
+          ./scripts/config --enable CONFIG_EXT4_FS
           ./scripts/config --enable CONFIG_VIRTIO_PCI
+          ./scripts/config --enable CONFIG_VIRTIO_MMIO
           ./scripts/config --enable CONFIG_VIRTIO_BLK
           ./scripts/config --enable CONFIG_VIRTIO_NET
           ./scripts/config --enable CONFIG_VIRTIO_CONSOLE
@@ -45,7 +47,7 @@ jobs:
           ./scripts/config --enable CONFIG_MAC80211
           ./scripts/config --enable CONFIG_RFKILL
 
-          # Common external USB Wi-Fi drivers built directly into kernel
+          # Common external USB Wi-Fi drivers built into kernel
           ./scripts/config --enable CONFIG_ATH9K_HTC
           ./scripts/config --enable CONFIG_RT2800USB
           ./scripts/config --enable CONFIG_MT7601U
@@ -58,16 +60,44 @@ jobs:
           cd ..
           rm -rf "linux-${KVER}" "linux-${KVER}.tar.xz"
 
-      - name: Build Debian ARM64 RootFS
+      - name: Build Bootable Debian ARM64 Ext4 Image
         run: |
+          mkdir -p rootfs_dir
           sudo mmdebstrap \
             --architectures=arm64 \
             --variant=minbase \
             --components="main,non-free-firmware" \
             --include="bash,ca-certificates,curl,iproute2,iputils-ping,iw,usbutils,wireless-tools,wpasupplicant,nmap,net-tools,openssh-client,python3,firmware-atheros,firmware-ralink,firmware-realtek" \
             bookworm \
-            out/whelk-rootfs-arm64.tar.zst \
+            rootfs_dir \
             http://deb.debian.org/debian
+
+          # Create fast auto-login init script for QEMU serial console
+          sudo tee rootfs_dir/sbin/whelk-init > /dev/null << 'EOF'
+          #!/bin/bash
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          export TERM=xterm-256color
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mkdir -p /dev/pts /tmp /run
+          mount -t devpts devpts /dev/pts
+          hostname whelk
+          ip link set lo up
+          ip link set eth0 up 2>/dev/null || true
+          ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+          ip route add default via 10.0.2.2 2>/dev/null || true
+          echo "nameserver 1.1.1.1" > /etc/resolv.conf
+          echo ""
+          echo "=== WHELK DEBIAN ARM64 ROOTLESS VM ==="
+          exec /bin/bash -i
+          EOF
+          sudo chmod +x rootfs_dir/sbin/whelk-init
+
+          # Pack directory into a 1.5GB ext4 disk image and gzip it
+          sudo mke2fs -t ext4 -d rootfs_dir -r 1 -N 0 -m 5 -L whelk-root out/whelk-rootfs-arm64.img 1536M
+          gzip -9 out/whelk-rootfs-arm64.img
+          sudo rm -rf rootfs_dir
 
       - name: Generate whelk_manifest.json
         env:
@@ -98,7 +128,7 @@ jobs:
               "version": tag,
               "arch": "arm64",
               "kernel": file_info("whelk-kernel-arm64"),
-              "rootfs": file_info("whelk-rootfs-arm64.tar.zst"),
+              "rootfs": file_info("whelk-rootfs-arm64.img.gz"),
           }
 
           with open("out/whelk_manifest.json", "w") as f:
@@ -113,5 +143,5 @@ jobs:
           name: "Whelk Core ${{ github.event.inputs.release_tag }}"
           files: |
             out/whelk-kernel-arm64
-            out/whelk-rootfs-arm64.tar.zst
+            out/whelk-rootfs-arm64.img.gz
             out/whelk_manifest.json
