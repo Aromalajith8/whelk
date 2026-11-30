@@ -32,12 +32,16 @@ def get_needed(elf_path):
 
 
 def to_whelk_so_name(soname):
+    if soname == "libz.so":
+        return "libwz.so"
     base = re.sub(r"\.so.*$", "", soname)
     rest = base[3:] if base.startswith("lib") else base
     return f"libw{rest}.so"
 
 
 def read_cstr(buf, offset):
+    if offset < 0 or offset >= len(buf):
+        return ""
     end = buf.find(b"\x00", offset)
     if end == -1:
         end = len(buf)
@@ -49,11 +53,13 @@ def patch_elf64_verneed(elf_path, soname_map):
     with open(elf_path, "rb") as f:
         data = bytearray(f.read())
 
-    if data[:4] != b"\x7fELF" or data[4] != 2:  # ELFCLASS64
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:  # ELFCLASS64
         return
 
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shoff == 0 or e_shnum == 0:
+        return
 
     shdrs = []
     for i in range(e_shnum):
@@ -65,7 +71,10 @@ def patch_elf64_verneed(elf_path, soname_map):
     if not dyn_shdr or not verneed_shdr:
         return
 
-    dynstr_shdr = shdrs[dyn_shdr[6]]  # sh_link -> .dynstr
+    dynstr_idx = dyn_shdr[6]
+    if dynstr_idx >= len(shdrs):
+        return
+    dynstr_shdr = shdrs[dynstr_idx]  # sh_link -> .dynstr
     dynstr_off, dynstr_size = dynstr_shdr[4], dynstr_shdr[5]
     dynstr = bytes(data[dynstr_off : dynstr_off + dynstr_size])
 
@@ -74,17 +83,21 @@ def patch_elf64_verneed(elf_path, soname_map):
     dyn_off, dyn_size = dyn_shdr[4], dyn_shdr[5]
     for pos in range(dyn_off, dyn_off + dyn_size, 16):
         d_tag, d_val = struct.unpack_from("<qQ", data, pos)
-        if d_tag == 0:
+        if d_tag == 0:  # DT_NULL
             break
         if d_tag == 1:  # DT_NEEDED
             name = read_cstr(dynstr, d_val)
-            needed_offsets[name] = d_val
+            if name:
+                needed_offsets[name] = d_val
 
     # Walk Elf64_Verneed entries and update vn_file to match DT_NEEDED
     vn_base = verneed_shdr[4]
     vn_count = verneed_shdr[7]  # sh_info = number of Verneed entries
     cur = vn_base
+    changed = False
     for _ in range(vn_count):
+        if cur + 16 > len(data):
+            break
         vn_version, vn_cnt, vn_file, vn_aux, vn_next = struct.unpack_from(
             "<HHIII", data, cur
         )
@@ -96,17 +109,23 @@ def patch_elf64_verneed(elf_path, soname_map):
                     f"{elf_path}: verneed '{old_name}' -> '{new_name}' missing from DT_NEEDED {list(needed_offsets)}"
                 )
             struct.pack_into("<I", data, cur + 4, needed_offsets[new_name])
+            changed = True
+            print(f"  [verneed] {os.path.basename(elf_path)}: {old_name} -> {new_name}")
         if vn_next == 0:
             break
         cur += vn_next
 
-    with open(elf_path, "wb") as f:
-        f.write(data)
+    if changed:
+        with open(elf_path, "wb") as f:
+            f.write(data)
 
 
 def verify_elf_verneed(elf_path, bundled_files):
-    """Fail the build immediately if any DT_NEEDED or verneed entry is broken."""
+    """Fail the build immediately if any DT_NEEDED or verneed entry is broken or references libz.so."""
     needed = set(get_needed(elf_path))
+    if "libz.so" in needed:
+        raise RuntimeError(f"{os.path.basename(elf_path)}: unpatched 'libz.so' still in DT_NEEDED {sorted(needed)}")
+
     for lib in needed:
         if lib not in BIONIC_SYS_LIBS and lib not in bundled_files:
             raise RuntimeError(f"{os.path.basename(elf_path)}: missing bundled lib '{lib}'")
@@ -129,6 +148,8 @@ def verify_elf_verneed(elf_path, bundled_files):
     for _ in range(verneed_shdr[7]):
         _, _, vn_file, _, vn_next = struct.unpack_from("<HHIII", data, cur)
         vn_name = read_cstr(dynstr, vn_file)
+        if vn_name == "libz.so":
+            raise RuntimeError(f"{os.path.basename(elf_path)}: unpatched 'libz.so' still in verneed")
         if vn_name not in needed:
             raise RuntimeError(
                 f"{os.path.basename(elf_path)}: verneed '{vn_name}' is not in DT_NEEDED {sorted(needed)}"
@@ -189,7 +210,7 @@ def main():
     qemu_dst = os.path.join(dst_dir, "libqemu.so")
     shutil.copy2(qemu_src, qemu_dst)
 
-    soname_map = {}
+    soname_map = {"libz.so": "libwz.so"}
     seen_elfs = set()
     elf_queue = [qemu_dst]
 
@@ -222,8 +243,8 @@ def main():
             subprocess.run(["patchelf", "--set-soname", fname, fpath], check=True)
         subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", fpath], check=True)
         for old_so in get_needed(fpath):
-            new_so = soname_map.get(old_so)
-            if new_so and new_so != old_so:
+            new_so = soname_map.get(old_so) or to_whelk_so_name(old_so)
+            if new_so != old_so:
                 subprocess.run(
                     ["patchelf", "--replace-needed", old_so, new_so, fpath],
                     check=True,
