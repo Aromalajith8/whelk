@@ -50,7 +50,7 @@ def read_cstr(buf, offset):
     return buf[offset:end].decode("utf-8", errors="ignore")
 
 
-def patch_elf64_verneed(elf_path, soname_map):
+def patch_elf64_verneed(elf_path, soname_map, bundled_set):
     """Sync SHT_GNU_verneed (vn_file) offsets with patched DT_NEEDED entries."""
     with open(elf_path, "rb") as f:
         data = bytearray(f.read())
@@ -109,15 +109,21 @@ def patch_elf64_verneed(elf_path, soname_map):
                 break
             cur += vn_next
             continue
-        new_name = soname_map.get(old_name, to_whelk_so_name(old_name))
-        if new_name != old_name:
-            if new_name not in needed_offsets:
-                raise RuntimeError(
-                    f"{elf_path}: verneed '{old_name}' -> '{new_name}' missing from DT_NEEDED {list(needed_offsets)}"
-                )
+
+        if old_name in bundled_set:
+            new_name = old_name
+        else:
+            new_name = soname_map.get(old_name) or to_whelk_so_name(old_name)
+
+        if new_name in needed_offsets and needed_offsets[new_name] != vn_file:
             struct.pack_into("<I", data, cur + 4, needed_offsets[new_name])
             changed = True
             print(f"  [verneed] {os.path.basename(elf_path)}: {old_name} -> {new_name}")
+        elif new_name != old_name and new_name not in needed_offsets:
+            raise RuntimeError(
+                f"{elf_path}: verneed '{old_name}' -> '{new_name}' missing from DT_NEEDED {list(needed_offsets)}"
+            )
+
         if vn_next == 0:
             break
         cur += vn_next
@@ -249,6 +255,7 @@ def main():
 
     # Patch SONAME, RPATH, DT_NEEDED, and SHT_GNU_verneed on every ELF
     all_files = sorted(os.listdir(dst_dir))
+    bundled_set = set(all_files)
     for fname in all_files:
         fpath = os.path.join(dst_dir, fname)
         os.chmod(fpath, 0o755)
@@ -256,7 +263,7 @@ def main():
             subprocess.run(["patchelf", "--set-soname", fname, fpath], check=True)
         subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", fpath], check=True)
         for old_so in get_needed(fpath):
-            if old_so in BIONIC_SYS_LIBS:
+            if old_so in BIONIC_SYS_LIBS or old_so in bundled_set:
                 continue
             new_so = soname_map.get(old_so) or to_whelk_so_name(old_so)
             if new_so != old_so:
@@ -264,10 +271,9 @@ def main():
                     ["patchelf", "--replace-needed", old_so, new_so, fpath],
                     check=True,
                 )
-        patch_elf64_verneed(fpath, soname_map)
+        patch_elf64_verneed(fpath, soname_map, bundled_set)
 
     # Strict self-check before zipping
-    bundled_set = set(all_files)
     for fname in all_files:
         verify_elf_verneed(os.path.join(dst_dir, fname), bundled_set)
 
