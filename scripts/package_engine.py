@@ -8,7 +8,7 @@ REPO = "https://packages-cf.termux.dev/apt/termux-main"
 PACKAGES_URL = f"{REPO}/dists/stable/main/binary-aarch64/Packages"
 ROOT_PKGS = ["qemu-system-aarch64-headless", "qemu-common"]
 
-# Android NDK/Bionic system libs provided by /system/lib64 (do NOT include libz.so)
+# Android NDK/Bionic system libs provided by /system/lib64 (do NOT rename or bundle)
 BIONIC_SYS_LIBS = {
     "libc.so",
     "libm.so",
@@ -32,6 +32,8 @@ def get_needed(elf_path):
 
 
 def to_whelk_so_name(soname):
+    if soname in BIONIC_SYS_LIBS:
+        return soname
     if soname == "libz.so":
         return "libwz.so"
     base = re.sub(r"\.so.*$", "", soname)
@@ -102,7 +104,12 @@ def patch_elf64_verneed(elf_path, soname_map):
             "<HHIII", data, cur
         )
         old_name = read_cstr(dynstr, vn_file)
-        new_name = soname_map.get(old_name, old_name)
+        if old_name in BIONIC_SYS_LIBS:
+            if vn_next == 0:
+                break
+            cur += vn_next
+            continue
+        new_name = soname_map.get(old_name, to_whelk_so_name(old_name))
         if new_name != old_name:
             if new_name not in needed_offsets:
                 raise RuntimeError(
@@ -124,7 +131,9 @@ def verify_elf_verneed(elf_path, bundled_files):
     """Fail the build immediately if any DT_NEEDED or verneed entry is broken or references libz.so."""
     needed = set(get_needed(elf_path))
     if "libz.so" in needed:
-        raise RuntimeError(f"{os.path.basename(elf_path)}: unpatched 'libz.so' still in DT_NEEDED {sorted(needed)}")
+        raise RuntimeError(
+            f"{os.path.basename(elf_path)}: unpatched 'libz.so' still in DT_NEEDED {sorted(needed)}"
+        )
 
     for lib in needed:
         if lib not in BIONIC_SYS_LIBS and lib not in bundled_files:
@@ -149,8 +158,10 @@ def verify_elf_verneed(elf_path, bundled_files):
         _, _, vn_file, _, vn_next = struct.unpack_from("<HHIII", data, cur)
         vn_name = read_cstr(dynstr, vn_file)
         if vn_name == "libz.so":
-            raise RuntimeError(f"{os.path.basename(elf_path)}: unpatched 'libz.so' still in verneed")
-        if vn_name not in needed:
+            raise RuntimeError(
+                f"{os.path.basename(elf_path)}: unpatched 'libz.so' still in verneed"
+            )
+        if vn_name not in BIONIC_SYS_LIBS and vn_name not in needed:
             raise RuntimeError(
                 f"{os.path.basename(elf_path)}: verneed '{vn_name}' is not in DT_NEEDED {sorted(needed)}"
             )
@@ -232,7 +243,9 @@ def main():
                     shutil.copy2(os.path.realpath(src), target)
                     elf_queue.append(target)
                 else:
-                    raise RuntimeError(f"Required shared library '{needed}' not found in {usr_lib}")
+                    raise RuntimeError(
+                        f"Required shared library '{needed}' not found in {usr_lib}"
+                    )
 
     # Patch SONAME, RPATH, DT_NEEDED, and SHT_GNU_verneed on every ELF
     all_files = sorted(os.listdir(dst_dir))
@@ -243,6 +256,8 @@ def main():
             subprocess.run(["patchelf", "--set-soname", fname, fpath], check=True)
         subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", fpath], check=True)
         for old_so in get_needed(fpath):
+            if old_so in BIONIC_SYS_LIBS:
+                continue
             new_so = soname_map.get(old_so) or to_whelk_so_name(old_so)
             if new_so != old_so:
                 subprocess.run(
