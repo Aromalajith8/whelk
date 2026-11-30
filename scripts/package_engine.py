@@ -1,18 +1,20 @@
 import os
 import re
 import shutil
+import struct
 import subprocess
 
 REPO = "https://packages-cf.termux.dev/apt/termux-main"
 PACKAGES_URL = f"{REPO}/dists/stable/main/binary-aarch64/Packages"
 ROOT_PKGS = ["qemu-system-aarch64-headless", "qemu-common"]
-ANDROID_SYS_LIBS = {
+
+# Android NDK/Bionic system libs provided by /system/lib64 (do NOT include libz.so)
+BIONIC_SYS_LIBS = {
     "libc.so",
     "libm.so",
     "libdl.so",
     "liblog.so",
     "libandroid.so",
-    "libz.so",
     "libOpenSLES.so",
     "libmediandk.so",
 }
@@ -29,14 +31,115 @@ def get_needed(elf_path):
     return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
 
 
-def normalize_name(soname):
-    if soname.endswith(".so"):
-        return soname
-    base = re.sub(r"\.so\..*$", "", soname)
-    return f"{base}.so"
+def to_whelk_so_name(soname):
+    base = re.sub(r"\.so.*$", "", soname)
+    rest = base[3:] if base.startswith("lib") else base
+    return f"libw{rest}.so"
+
+
+def read_cstr(buf, offset):
+    end = buf.find(b"\x00", offset)
+    if end == -1:
+        end = len(buf)
+    return buf[offset:end].decode("utf-8", errors="ignore")
+
+
+def patch_elf64_verneed(elf_path, soname_map):
+    """Sync SHT_GNU_verneed (vn_file) offsets with patched DT_NEEDED entries."""
+    with open(elf_path, "rb") as f:
+        data = bytearray(f.read())
+
+    if data[:4] != b"\x7fELF" or data[4] != 2:  # ELFCLASS64
+        return
+
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+
+    shdrs = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        shdrs.append(struct.unpack_from("<IIQQQQIIQQ", data, off))
+
+    dyn_shdr = next((s for s in shdrs if s[1] == 6), None)  # SHT_DYNAMIC
+    verneed_shdr = next((s for s in shdrs if s[1] == 0x6FFFFFFE), None)  # SHT_GNU_verneed
+    if not dyn_shdr or not verneed_shdr:
+        return
+
+    dynstr_shdr = shdrs[dyn_shdr[6]]  # sh_link -> .dynstr
+    dynstr_off, dynstr_size = dynstr_shdr[4], dynstr_shdr[5]
+    dynstr = bytes(data[dynstr_off : dynstr_off + dynstr_size])
+
+    # Map each DT_NEEDED string -> its exact offset in .dynstr
+    needed_offsets = {}
+    dyn_off, dyn_size = dyn_shdr[4], dyn_shdr[5]
+    for pos in range(dyn_off, dyn_off + dyn_size, 16):
+        d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+        if d_tag == 0:
+            break
+        if d_tag == 1:  # DT_NEEDED
+            name = read_cstr(dynstr, d_val)
+            needed_offsets[name] = d_val
+
+    # Walk Elf64_Verneed entries and update vn_file to match DT_NEEDED
+    vn_base = verneed_shdr[4]
+    vn_count = verneed_shdr[7]  # sh_info = number of Verneed entries
+    cur = vn_base
+    for _ in range(vn_count):
+        vn_version, vn_cnt, vn_file, vn_aux, vn_next = struct.unpack_from(
+            "<HHIII", data, cur
+        )
+        old_name = read_cstr(dynstr, vn_file)
+        new_name = soname_map.get(old_name, old_name)
+        if new_name != old_name:
+            if new_name not in needed_offsets:
+                raise RuntimeError(
+                    f"{elf_path}: verneed '{old_name}' -> '{new_name}' missing from DT_NEEDED {list(needed_offsets)}"
+                )
+            struct.pack_into("<I", data, cur + 4, needed_offsets[new_name])
+        if vn_next == 0:
+            break
+        cur += vn_next
+
+    with open(elf_path, "wb") as f:
+        f.write(data)
+
+
+def verify_elf_verneed(elf_path, bundled_files):
+    """Fail the build immediately if any DT_NEEDED or verneed entry is broken."""
+    needed = set(get_needed(elf_path))
+    for lib in needed:
+        if lib not in BIONIC_SYS_LIBS and lib not in bundled_files:
+            raise RuntimeError(f"{os.path.basename(elf_path)}: missing bundled lib '{lib}'")
+
+    with open(elf_path, "rb") as f:
+        data = f.read()
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    shdrs = [
+        struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    verneed_shdr = next((s for s in shdrs if s[1] == 0x6FFFFFFE), None)
+    if not verneed_shdr:
+        return
+
+    dynstr_shdr = shdrs[verneed_shdr[6]]
+    dynstr = data[dynstr_shdr[4] : dynstr_shdr[4] + dynstr_shdr[5]]
+    cur = verneed_shdr[4]
+    for _ in range(verneed_shdr[7]):
+        _, _, vn_file, _, vn_next = struct.unpack_from("<HHIII", data, cur)
+        vn_name = read_cstr(dynstr, vn_file)
+        if vn_name not in needed:
+            raise RuntimeError(
+                f"{os.path.basename(elf_path)}: verneed '{vn_name}' is not in DT_NEEDED {sorted(needed)}"
+            )
+        if vn_next == 0:
+            break
+        cur += vn_next
 
 
 def main():
+    shutil.rmtree("out", ignore_errors=True)
     os.makedirs("work/debs", exist_ok=True)
     os.makedirs("work/root", exist_ok=True)
     os.makedirs("out/jniLibs/arm64-v8a", exist_ok=True)
@@ -97,33 +200,42 @@ def main():
         seen_elfs.add(cur)
 
         for needed in get_needed(cur):
-            if needed in ANDROID_SYS_LIBS:
+            if needed in BIONIC_SYS_LIBS:
                 continue
-            norm = normalize_name(needed)
-            soname_map[needed] = norm
-            target = os.path.join(dst_dir, norm)
+            new_name = to_whelk_so_name(needed)
+            soname_map[needed] = new_name
+            target = os.path.join(dst_dir, new_name)
             if not os.path.exists(target):
                 src = os.path.join(usr_lib, needed)
                 if os.path.exists(src):
-                    real_src = os.path.realpath(src)
-                    shutil.copy2(real_src, target)
+                    shutil.copy2(os.path.realpath(src), target)
                     elf_queue.append(target)
                 else:
-                    print(f"WARNING: {needed} not found in usr/lib")
+                    raise RuntimeError(f"Required shared library '{needed}' not found in {usr_lib}")
 
-    for fname in os.listdir(dst_dir):
+    # Patch SONAME, RPATH, DT_NEEDED, and SHT_GNU_verneed on every ELF
+    all_files = sorted(os.listdir(dst_dir))
+    for fname in all_files:
         fpath = os.path.join(dst_dir, fname)
         os.chmod(fpath, 0o755)
-        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", fpath], check=False)
+        if fname != "libqemu.so":
+            subprocess.run(["patchelf", "--set-soname", fname, fpath], check=True)
+        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", fpath], check=True)
         for old_so in get_needed(fpath):
             new_so = soname_map.get(old_so)
             if new_so and new_so != old_so:
                 subprocess.run(
                     ["patchelf", "--replace-needed", old_so, new_so, fpath],
-                    check=False,
+                    check=True,
                 )
+        patch_elf64_verneed(fpath, soname_map)
 
-    print(f"Done! Bundled {len(os.listdir(dst_dir))} ELF files into {dst_dir}")
+    # Strict self-check before zipping
+    bundled_set = set(all_files)
+    for fname in all_files:
+        verify_elf_verneed(os.path.join(dst_dir, fname), bundled_set)
+
+    print(f"Verified! {len(all_files)} ELF files cleanly patched in {dst_dir}")
 
 
 if __name__ == "__main__":
