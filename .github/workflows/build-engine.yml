@@ -138,6 +138,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.release_tag }}
-          name: "Whelk Engine ${{ github.event.inputs.release_tag }}"
+          name: "Whelk Engine ${{ githb.event.inputs.release_tag }}"
           files: |
             out/whelk-engine-arm64.zip
