@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. core-v0.2.0)"
+        description: "Release tag (e.g. core-v0.3.0)"
         required: true
-        default: "core-v0.2.0"
+        default: "core-v0.3.0"
 
 permissions:
   contents: write
@@ -21,7 +21,7 @@ jobs:
           sudo apt-get install -y \
             gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev \
             wget xz-utils gzip e2fsprogs mmdebstrap qemu-user-static \
-            binfmt-support debian-archive-keyring python3
+            binfmt-support debian-archive-keyring openssh-client python3
 
       - name: Build Custom ARM64 Kernel (Linux 6.6 LTS)
         run: |
@@ -33,10 +33,8 @@ jobs:
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
 
-          # VirtIO, Ext4, USB xHCI passthrough, and Wireless stack
-          ./scripts/config --enable CONFIG_EXT4_FS
+          # Enable VirtIO, USB xHCI passthrough, and Wireless stack
           ./scripts/config --enable CONFIG_VIRTIO_PCI
-          ./scripts/config --enable CONFIG_VIRTIO_MMIO
           ./scripts/config --enable CONFIG_VIRTIO_BLK
           ./scripts/config --enable CONFIG_VIRTIO_NET
           ./scripts/config --enable CONFIG_VIRTIO_CONSOLE
@@ -47,7 +45,7 @@ jobs:
           ./scripts/config --enable CONFIG_MAC80211
           ./scripts/config --enable CONFIG_RFKILL
 
-          # Common external USB Wi-Fi drivers built into kernel
+          # Common external USB Wi-Fi drivers built directly into kernel
           ./scripts/config --enable CONFIG_ATH9K_HTC
           ./scripts/config --enable CONFIG_RT2800USB
           ./scripts/config --enable CONFIG_MT7601U
@@ -60,44 +58,97 @@ jobs:
           cd ..
           rm -rf "linux-${KVER}" "linux-${KVER}.tar.xz"
 
-      - name: Build Bootable Debian ARM64 Ext4 Image
+      - name: Build Bootable Debian ARM64 RootFS (SSH + Pentest/OSINT Base)
         run: |
-          mkdir -p rootfs_dir
+          mkdir -p work/rootfs out
           sudo mmdebstrap \
             --architectures=arm64 \
             --variant=minbase \
             --components="main,non-free-firmware" \
-            --include="bash,ca-certificates,curl,iproute2,iputils-ping,iw,usbutils,wireless-tools,wpasupplicant,nmap,net-tools,openssh-client,python3,firmware-atheros,firmware-ralink,firmware-realtek" \
+            --include="bash,ca-certificates,curl,iproute2,iputils-ping,iw,usbutils,wireless-tools,wpasupplicant,nmap,net-tools,openssh-client,openssh-server,python3,jq,whois,dnsutils,procps,firmware-atheros,firmware-ralink,firmware-realtek" \
             bookworm \
-            rootfs_dir \
+            work/rootfs \
             http://deb.debian.org/debian
 
-          # Create fast auto-login init script for QEMU serial console
-          sudo tee rootfs_dir/sbin/whelk-init > /dev/null << 'EOF'
-          #!/bin/bash
-          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          # Set root password for loopback SSH (127.0.0.1:2222)
+          sudo chroot work/rootfs /bin/sh -c 'echo "root:whelk" | chpasswd'
+
+          # Pre-generate Ed25519 SSH host key so first VM boot is fast
+          sudo rm -f work/rootfs/etc/ssh/ssh_host_*
+          sudo ssh-keygen -t ed25519 -f work/rootfs/etc/ssh/ssh_host_ed25519_key -N ""
+
+          # Configure fast root SSH login with zero MOTD clutter
+          sudo mkdir -p work/rootfs/etc/ssh/sshd_config.d
+          sudo tee work/rootfs/etc/ssh/sshd_config.d/01-whelk.conf > /dev/null << 'EOF'
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          UseDNS no
+          PrintMotd no
+          PrintLastLog no
+          EOF
+          sudo rm -f work/rootfs/etc/motd work/rootfs/etc/update-motd.d/*
+
+          # Styled Kali/Stryker-inspired Whelk shell prompt
+          sudo tee work/rootfs/root/.profile > /dev/null << 'EOF'
+          if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then
+            . "$HOME/.bashrc"
+          fi
+          EOF
+
+          sudo tee work/rootfs/root/.bashrc > /dev/null << 'EOF'
           export TERM=xterm-256color
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          alias ls='ls --color=auto'
+          alias ll='ls -lah --color=auto'
+          alias grep='grep --color=auto'
+
+          case $- in
+            *i*)
+              clear
+              printf '\033[1;33m⚡\033[0m \033[1;36mWHELK\033[0m \033[90m- rootless pentest shell\033[0m\n'
+              PS1='\[\033[1;34m\]┌─(\[\033[1;33m\]⚡\[\033[1;36m\]Whelk\[\033[1;34m\])-[\[\033[1;37m\]\w\[\033[1;34m\]]\n└─#\[\033[0m\] '
+              ;;
+          esac
+          EOF
+
+          # Quiet PID 1 init script: mounts filesystems, configures QEMU SLIRP net, starts sshd
+          sudo tee work/rootfs/sbin/whelk-init > /dev/null << 'EOF'
+          #!/bin/sh
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           mount -t proc proc /proc
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-          mkdir -p /dev/pts /tmp /run
+          mkdir -p /dev/pts /dev/shm /run /tmp
           mount -t devpts devpts /dev/pts
+          mount -t tmpfs tmpfs /dev/shm
+          mount -t tmpfs tmpfs /run
+          mkdir -p /run/sshd
+          chmod 0755 /run/sshd
           hostname whelk
-          ip link set lo up
-          ip link set eth0 up 2>/dev/null || true
-          ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
-          ip route add default via 10.0.2.2 2>/dev/null || true
-          echo "nameserver 1.1.1.1" > /etc/resolv.conf
-          echo ""
-          echo "=== WHELK DEBIAN ARM64 ROOTLESS VM ==="
-          exec /bin/bash -i
-          EOF
-          sudo chmod +x rootfs_dir/sbin/whelk-init
+          echo "127.0.0.1 localhost whelk" > /etc/hosts
 
-          # Pack directory into a 1.5GB ext4 disk image and gzip it
-          sudo mke2fs -t ext4 -d rootfs_dir -r 1 -N 0 -m 5 -L whelk-root out/whelk-rootfs-arm64.img 1536M
-          gzip -9 out/whelk-rootfs-arm64.img
-          sudo rm -rf rootfs_dir
+          ip link set lo up
+          IFACE=$(ls /sys/class/net \vert{} grep -v '^lo$' | head -n 1)
+          if [ -n "$IFACE" ]; then
+            ip link set "$IFACE" up
+            ip addr add 10.0.2.15/24 dev "$IFACE" 2>/dev/null || true
+            ip route add default via 10.0.2.2 2>/dev/null || true
+          fi
+          echo "nameserver 10.0.2.3" > /etc/resolv.conf
+
+          [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" >/dev/null 2>&1
+          /usr/sbin/sshd
+          echo "[whelk-init] sshd ready on 10.0.2.15:22"
+
+          exec /bin/sh -c 'while true; do sleep 3600; done'
+          EOF
+          sudo chmod +x work/rootfs/sbin/whelk-init
+
+          # Build 1.5 GB ext4 disk image and compress with gzip
+          sudo mke2fs -t ext4 -d work/rootfs -L whelk-root -F out/whelk-rootfs-arm64.img 1536M
+          sudo chown "$(id -u):$(id -g)" out/whelk-rootfs-arm64.img
+          gzip -6 out/whelk-rootfs-arm64.img
 
       - name: Generate whelk_manifest.json
         env:
@@ -141,6 +192,7 @@ jobs:
         with:
           tag_name: ${{ github.event.inputs.release_tag }}
           name: "Whelk Core ${{ github.event.inputs.release_tag }}"
+          make_latest: true
           files: |
             out/whelk-kernel-arm64
             out/whelk-rootfs-arm64.img.gz
